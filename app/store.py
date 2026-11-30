@@ -44,6 +44,22 @@ class SessionState:
         self.marks: list[dict] = []
         self.revision = 0
         self.last_seen = time.time()
+        # 每个会话状态对象都有唯一的 generation；恢复示例会换成新对象，
+        # 即使折法内容与恢复前相同，旧对位凭据也会失效。
+        self.generation = secrets.token_hex(12)
+
+    @property
+    def mapping_token(self) -> str:
+        """当前折法下对位结果的凭据；改省或恢复示例后必定变化。"""
+
+        return f"{self.generation}.{self.revision}"
+
+    def mapping_is_current(self, token: object) -> bool:
+        """对位结果是否仍属于当前会话、当前折法。"""
+
+        return isinstance(token, str) and secrets.compare_digest(
+            token, self.mapping_token
+        )
 
     def evaluate_marks(self) -> None:
         for mark in self.marks:
@@ -78,6 +94,7 @@ class SessionState:
             "alignment": alignment,
             "marks": marks,
             "revision": self.revision,
+            "mapping_token": self.mapping_token,
         }
 
     def set_config(self, config: dict) -> None:

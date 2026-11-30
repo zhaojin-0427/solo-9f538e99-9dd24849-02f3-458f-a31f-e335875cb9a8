@@ -273,6 +273,15 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.25), 0 0 12px rgba(255, 255, 255, 0.5);
   z-index: 4;
 }
+.pin.source.pending {
+  background: transparent;
+  border: 2px dashed #fff;
+  animation: pending-pulse 1s ease-in-out infinite;
+}
+@keyframes pending-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
 .pin.target {
   background: var(--accent-2);
   box-shadow: 0 0 0 3px rgba(143, 180, 168, 0.28);

@@ -152,7 +152,7 @@ def create_app() -> Flask:
             return {"ok": False, "error": str(exc), **state.snapshot()}, 400
         except ValueError as exc:
             return {"ok": False, "error": str(exc), **state.snapshot()}, 400
-        return {"ok": True, **result}, 200
+        return {"ok": True, **result, "mapping_token": state.mapping_token}, 200
 
     @app.post("/api/marks")
     @with_session
@@ -169,15 +169,18 @@ def create_app() -> Flask:
             }, 409
         try:
             data = json_body()
+            token = data.get("mapping_token")
+            if not state.mapping_is_current(token):
+                return {
+                    "ok": False,
+                    "error": "折法已在别处更新，这次对位已失效；请按当前折法重新点选。",
+                    "stale": True,
+                    **state.snapshot(),
+                }, 409
             a_positions, b_positions, walk = calc.validate_mark_positions(
                 state.config, data.get("a"), data.get("b")
             )
-        except calc.PositionError as exc:
-            return {"ok": False, "error": str(exc), **state.snapshot()}, 400
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc), **state.snapshot()}, 400
-
-        try:
+            # 与校验同一把锁内完成登记，避免在校验和写入之间折法被改。
             mark = state.add_mark(a_positions, b_positions, walk)
         except DuplicateMark:
             return {
@@ -185,6 +188,10 @@ def create_app() -> Flask:
                 "error": "该对位置已经登记过记号，无需重复登记。",
                 **state.snapshot(),
             }, 409
+        except calc.PositionError as exc:
+            return {"ok": False, "error": str(exc), **state.snapshot()}, 400
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), **state.snapshot()}, 400
         return state_response(
             state,
             status=201,

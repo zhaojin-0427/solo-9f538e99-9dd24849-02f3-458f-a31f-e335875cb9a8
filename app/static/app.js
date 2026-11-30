@@ -4,8 +4,10 @@ const MAX_DARTS = 3;
 
 const state = {
   data: null,          // 服务器快照
-  selected: null,      // { side: "a"|"b", x: number, walk: number }
-  mapping: null,       // /api/map 的结果
+  selected: null,      // { side, x, walk, pending }
+  mapping: null,       // 最近一次已返回的 /api/map 结果
+  mapSeq: 0,           // 每次点选/折法变化递增，只认最新一次点选
+  registerPending: false,
   pendingConfig: null,
 };
 
@@ -52,7 +54,7 @@ async function api(path, options = {}) {
   }
   if (payload && payload.config && payload.sides && payload.alignment) {
     // 大多数接口都会带上完整快照，顺手同步
-    applySnapshot(payload);
+    if (options.snapshot !== false) applySnapshot(payload);
   }
   return { ok: response.ok && payload.ok !== false, status: response.status, data: payload };
 }
@@ -77,11 +79,23 @@ function showErrors(selector, messages) {
 
 // ---------- 快照渲染 ----------
 
+function mappingIsCurrent() {
+  return Boolean(
+    state.mapping &&
+    state.data &&
+    state.mapping.mapping_token !== undefined &&
+    state.mapping.mapping_token === state.data.mapping_token &&
+    !(state.selected && state.selected.pending)
+  );
+}
+
 function applySnapshot(data) {
-  const revisionChanged = state.data && state.data.revision !== data.revision;
+  // 折法或会话被改过（含另一标签页改省、恢复示例）时，旧点选与旧对位全部作废。
+  // 录入区里尚未提交的编辑不在这里强拆，只有明确被拒绝时才按当前折法重填。
+  const tokenChanged = !state.data || state.data.mapping_token !== data.mapping_token;
   state.data = data;
-  if (revisionChanged) {
-    // 折法变了，旧的选中位置/映射已失效
+  if (tokenChanged) {
+    state.mapSeq += 1;
     state.selected = null;
     state.mapping = null;
   }
@@ -253,18 +267,24 @@ function renderRulers() {
     const selectedHere = state.selected && state.selected.side === side;
     const targets = [];
     if (state.mapping && state.mapping.target.side === side) {
-      for (const point of state.mapping.target.points) targets.push(point);
+      // 迟到的旧对位不得出现在标尺上：只画与当前快照折法一致的结果。
+      if (state.mapping.mapping_token === state.data.mapping_token) {
+        for (const point of state.mapping.target.points) targets.push(point);
+      }
     }
 
     if (selectedHere) {
       ruler.appendChild(el("div", {
-        class: "pin source",
+        class: `pin source ${state.selected.pending ? "pending" : ""}`,
         style: `left:${xToPercent(state.selected.x, length)}%`,
+        title: state.selected.pending ? "等待对位结果…" : undefined,
       }));
       const label = el("div", {
         class: "pin-label",
         style: `left:${xToPercent(state.selected.x, length)}%`,
-        text: `${state.selected.x} mm`,
+        text: state.selected.pending
+          ? `${state.selected.x} mm · 查询中…`
+          : `${state.selected.x} mm`,
       });
       ruler.appendChild(label);
     }
@@ -338,13 +358,44 @@ async function selectPoint(side, x) {
     return;
   }
   showErrors("#map-errors", []);
-  const result = await api("/api/map", { method: "POST", body: { side, x } });
+
+  // 每次点选都有序号：先点的结果无论多晚返回，只要之后又点过，就一律丢弃；
+  // 新点选在等待结果时，上一次的对位立即作废，不能再登记。
+  const seq = ++state.mapSeq;
+  const tokenAtRequest = state.data.mapping_token;
+  state.selected = { side, x, walk: null, pending: true };
+  state.mapping = null;
+  renderRulers();
+  renderMapping();
+  updateRegisterButton();
+
+  const result = await api("/api/map", {
+    method: "POST",
+    body: { side, x },
+    snapshot: false,
+  });
+  if (seq !== state.mapSeq) return;  // 已有更新的点选或折法变化，这次结果作废
+
   if (!result.ok) {
+    state.selected = null;
+    state.mapping = null;
     toast(result.data.error || "对位失败", true);
     showErrors("#map-errors", [result.data.error || "对位失败"]);
+    renderRulers();
+    renderMapping();
+    updateRegisterButton();
     return;
   }
-  state.selected = { side, x, walk: result.data.source.walk };
+  if (result.data.mapping_token !== tokenAtRequest) {
+    // 请求期间折法已被改过（可能来自另一标签页），结果不能再用。
+    state.selected = null;
+    state.mapping = null;
+    toast("折法已在别处更新，这次对位已失效；请按当前折法重新点选。", true);
+    const fresh = await api("/api/state", { snapshot: false });
+    if (fresh.ok) applySnapshot(fresh.data);
+    return;
+  }
+  state.selected = { side, x, walk: result.data.source.walk, pending: false };
   state.mapping = result.data;
   renderRulers();
   renderMapping();
@@ -363,7 +414,9 @@ function renderMapping() {
       class: "placeholder",
       text: paused
         ? "两侧折后不等长，对位暂停。记号仍保留在纸样原位。"
-        : "尚未点选。点标尺上任一可走缝位置开始对位。",
+        : state.selected && state.selected.pending
+          ? `正在查找 ${state.selected.x} mm 的对侧原位…`
+          : "尚未点选。点标尺上任一可走缝位置开始对位。",
     }));
     return;
   }
@@ -394,21 +447,52 @@ function renderMapping() {
 function updateRegisterButton() {
   const button = $("#register-mark");
   const paused = !state.data || state.data.alignment.state !== "ready";
-  button.disabled = paused || !state.mapping;
+  button.disabled = paused || state.registerPending || !mappingIsCurrent();
 }
 
 async function registerMark() {
-  if (!state.mapping) return;
-  const { source, target } = state.mapping;
+  if (state.registerPending || !mappingIsCurrent()) return;
+  const { source, target, mapping_token } = state.mapping;
   const a = [], b = [];
   for (const p of target.points) {
     if (target.side === "a") a.push(p.x); else b.push(p.x);
   }
   if (source.side === "a") a.push(source.x); else b.push(source.x);
-  const result = await api("/api/marks", { method: "POST", body: { a, b } });
+  state.registerPending = true;
+  updateRegisterButton();
+  let result;
+  try {
+    result = await api("/api/marks", {
+      method: "POST",
+      body: { a, b, mapping_token },
+      snapshot: false,
+    });
+  } finally {
+    state.registerPending = false;
+  }
   if (!result.ok) {
+    if (result.data.stale) {
+      // 这次对位按旧折法算出的，跨页改省/恢复示例后不再登记；
+      // 清掉旧对位，按服务器当前折法刷新页面（含录入区），提示重新点选。
+      state.mapSeq += 1;
+      state.selected = null;
+      state.mapping = null;
+      state.pendingConfig = false;
+      $("#apply-config").textContent = "更新折法并复核";
+      if (result.data.config && result.data.sides && result.data.alignment) {
+        applySnapshot(result.data);
+      }
+      renderConfig();
+      renderRulers();
+      renderMapping();
+      updateRegisterButton();
+      toast(result.data.error || "折法已更新，请重新点选。", true);
+      showErrors("#map-errors", [result.data.error || "折法已更新，请重新点选。"]);
+      return;
+    }
     toast(result.data.error || "登记失败", true);
     showErrors("#map-errors", [result.data.error || "登记失败"]);
+    updateRegisterButton();
     return;
   }
   showErrors("#map-errors", []);
@@ -544,8 +628,7 @@ function bind() {
     }
     state.pendingConfig = false;
     $("#apply-config").textContent = "更新折法并复核";
-    state.selected = null;
-    state.mapping = null;
+    // applySnapshot 会因 mapping_token 变化清掉旧点选与旧对位
     applySnapshot(result.data);
     toast(result.data.message || "折法已更新");
   });
@@ -558,10 +641,9 @@ function bind() {
       return;
     }
     state.pendingConfig = false;
-    state.selected = null;
-    state.mapping = null;
-    $("#apply-config").textContent = "更新折法并复核";
+    // 恢复示例会换新会话对象，mapping_token 必变，旧对位与在途点选一并作废。
     applySnapshot(result.data);
+    $("#apply-config").textContent = "更新折法并复核";
     toast(result.data.message || "已清空");
   });
 
@@ -583,6 +665,25 @@ function bind() {
     if (!state.data) return;
     renderRulers();
   });
+
+  // 另一标签页改省或恢复示例后，回到本页立即按服务器当前折法刷新，
+  // 旧点选/旧对位随之作废，不会让迟到的旧结果重新出现在标尺上。
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.data) {
+      refreshState();
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (state.data) refreshState();
+  });
+}
+
+async function refreshState() {
+  const seq = state.mapSeq;
+  const result = await api("/api/state", { snapshot: false });
+  if (!result.ok) return;
+  if (state.mapSeq !== seq) return;  // 期间已有新的点选，勿用旧快照覆盖
+  applySnapshot(result.data);
 }
 
 async function boot() {

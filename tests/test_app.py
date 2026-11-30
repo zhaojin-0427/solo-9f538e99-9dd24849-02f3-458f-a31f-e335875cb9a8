@@ -177,6 +177,18 @@ def post(client, url, body=None, **kwargs):
     )
 
 
+def mapping_token(client):
+    return client.get("/api/state").get_json()["mapping_token"]
+
+
+def register(client, a, b, token=None):
+    """按当前折法取一份对位凭据后登记记号。"""
+
+    if token is None:
+        token = mapping_token(client)
+    return post(client, "/api/marks", {"a": a, "b": b, "mapping_token": token})
+
+
 def test_csrf_required(client):
     response = client.post("/api/config", json=valid_raw())
     assert response.status_code == 403
@@ -222,7 +234,7 @@ def test_config_roundtrip_and_map(client):
 
 def test_register_mark_at_fold_stores_both_ends(client):
     post(client, "/api/config", symmetric_raw())
-    response = post(client, "/api/marks", {"a": [40], "b": [40, 46]})
+    response = register(client, [40], [40, 46])
     assert response.status_code == 201, response.get_json()
     data = response.get_json()
     assert data["marks"][0]["status"] == "registered"
@@ -233,23 +245,23 @@ def test_register_mark_at_fold_stores_both_ends(client):
 
 def test_register_rejects_mismatched_walk(client):
     post(client, "/api/config", valid_raw())
-    response = post(client, "/api/marks", {"a": [39], "b": [40]})
+    response = register(client, [39], [40])
     assert response.status_code == 400
     assert "走缝距离不一致" in response.get_json()["error"]
 
 
 def test_register_rejects_inside_dart(client):
     post(client, "/api/config", symmetric_raw())
-    response = post(client, "/api/marks", {"a": [43], "b": [40, 46]})
+    response = register(client, [43], [40, 46])
     assert response.status_code == 400
     assert "省道内部" in response.get_json()["error"]
 
 
 def test_register_rejects_duplicate_mark(client):
     post(client, "/api/config", valid_raw())
-    first = post(client, "/api/marks", {"a": [10], "b": [10]})
+    first = register(client, [10], [10])
     assert first.status_code == 201
-    again = post(client, "/api/marks", {"a": [10], "b": [10]})
+    again = register(client, [10], [10])
     assert again.status_code == 409
     assert "已经登记过" in again.get_json()["error"]
     assert len(again.get_json()["marks"]) == 1
@@ -259,7 +271,7 @@ def test_config_accepts_flat_body_and_reset(client):
     response = post(client, "/api/config", valid_raw())  # 兼容扁平请求体
     assert response.status_code == 200
     assert response.get_json()["config"]["side_a"]["length"] == 120
-    post(client, "/api/marks", {"a": [10], "b": [10]})
+    register(client, [10], [10])
     reset = post(client, "/api/reset")
     assert reset.status_code == 200
     assert reset.get_json()["marks"] == []
@@ -267,13 +279,13 @@ def test_config_accepts_flat_body_and_reset(client):
 
 def test_register_rejects_more_than_two_positions(client):
     post(client, "/api/config", symmetric_raw())
-    response = post(client, "/api/marks", {"a": [10], "b": [10, 20, 30]})
+    response = register(client, [10], [10, 20, 30])
     assert response.status_code == 400
 
 
 def test_mark_persists_after_recheck_and_marks_redraw(client):
     post(client, "/api/config", symmetric_raw())
-    post(client, "/api/marks", {"a": [40], "b": [40, 46]})
+    register(client, [40], [40, 46])
 
     # 改省：两侧省道都放宽到 8 mm，记号原位不变，但 B 端位不再同距
     changed = symmetric_raw()
@@ -290,7 +302,7 @@ def test_mark_persists_after_recheck_and_marks_redraw(client):
 
 def test_mark_matching_after_change_stays_registered(client):
     post(client, "/api/config", valid_raw())
-    post(client, "/api/marks", {"a": [10], "b": [10]})
+    register(client, [10], [10])
 
     # 改省但该处走缝距离不变：省道移到记号之后
     changed = valid_raw()
@@ -304,7 +316,8 @@ def test_mark_matching_after_change_stays_registered(client):
 
 def test_unequal_folds_pause_and_preserve_marks(client):
     post(client, "/api/config", symmetric_raw())
-    post(client, "/api/marks", {"a": [40], "b": [40, 46]})
+    token_before_pause = mapping_token(client)
+    register(client, [40], [40, 46])
 
     paused_config = symmetric_raw()
     paused_config["side_a"]["darts"] = [{"start": 40, "end": 47}]  # 7 mm
@@ -317,7 +330,7 @@ def test_unequal_folds_pause_and_preserve_marks(client):
     assert data["marks"][0]["paused"] is True
 
     # 暂停期间不能登记新记号，也不能复核改写状态
-    blocked = post(client, "/api/marks", {"a": [10], "b": [10]})
+    blocked = register(client, [10], [10], token=token_before_pause)
     assert blocked.status_code == 409
     blocked_map = post(client, "/api/map", {"side": "a", "x": 10})
     assert blocked_map.status_code == 409
@@ -342,7 +355,7 @@ def test_unequal_folds_pause_and_preserve_marks(client):
 
 def test_paused_marks_keep_previous_status_until_recheck(client):
     post(client, "/api/config", symmetric_raw())
-    post(client, "/api/marks", {"a": [10], "b": [10]})
+    register(client, [10], [10])
     paused = symmetric_raw()
     paused["side_b"]["darts"] = [{"start": 40, "end": 47}]
     data = post(client, "/api/config", paused).get_json()
@@ -353,7 +366,7 @@ def test_paused_marks_keep_previous_status_until_recheck(client):
 
 def test_delete_mark(client):
     post(client, "/api/config", valid_raw())
-    mark_id = post(client, "/api/marks", {"a": [10], "b": [10]}).get_json()["marks"][0]["id"]
+    mark_id = register(client, [10], [10]).get_json()["marks"][0]["id"]
     response = client.delete(
         f"/api/marks/{mark_id}", headers={"X-CSRF-Token": csrf(client)}
     )
@@ -368,7 +381,87 @@ def test_delete_mark(client):
 
 def test_sessions_are_isolated(client):
     post(client, "/api/config", valid_raw())
-    post(client, "/api/marks", {"a": [10], "b": [10]})
+    register(client, [10], [10])
     other = create_app().test_client()
     other.get("/")
     assert other.get("/api/state").get_json()["marks"] == []
+
+
+# ---------- 跨标签页：改省后旧对位不得再登记 ----------
+
+
+def test_map_response_carries_mapping_token(client):
+    data = post(client, "/api/map", {"side": "a", "x": 10}).get_json()
+    assert data["mapping_token"] == mapping_token(client)
+
+
+def test_config_change_invalidates_pending_mapping_even_if_positions_match(client):
+    post(client, "/api/config", valid_raw())
+    token = mapping_token(client)
+    # 另一标签页改省，记号坐标按新折法仍对得上
+    changed = valid_raw()
+    changed["side_a"]["darts"] = [{"start": 20, "end": 26}]
+    changed["side_b"]["darts"] = [{"start": 30, "end": 36}]
+    post(client, "/api/config", changed)
+    assert mapping_token(client) != token
+
+    response = post(
+        client, "/api/marks", {"a": [10], "b": [10], "mapping_token": token}
+    )
+    assert response.status_code == 409
+    data = response.get_json()
+    assert data["stale"] is True
+    assert data["marks"] == []
+    assert data["config"]["side_a"]["darts"] == [{"start": 20, "end": 26}]
+    assert "重新点选" in data["error"]
+
+
+def test_reset_invalidates_mapping_even_when_config_is_unchanged(client):
+    # 不改折法直接恢复示例：折法前后完全相同，旧凭据仍必须失效
+    token = mapping_token(client)
+    post(client, "/api/reset")
+    assert mapping_token(client) != token
+
+    response = post(
+        client, "/api/marks", {"a": [10], "b": [10], "mapping_token": token}
+    )
+    assert response.status_code == 409
+    assert response.get_json()["stale"] is True
+    assert response.get_json()["marks"] == []
+
+    # 恢复示例后的新点选（新凭据）可以正常登记
+    fresh = post(client, "/api/map", {"side": "a", "x": 10}).get_json()["mapping_token"]
+    assert register(client, [10], [10], token=fresh).status_code == 201
+
+
+def test_register_without_token_is_rejected(client):
+    response = post(client, "/api/marks", {"a": [10], "b": [10]})
+    assert response.status_code == 409
+    assert response.get_json()["stale"] is True
+    assert response.get_json()["marks"] == []
+
+
+def test_other_tab_change_does_not_need_shared_token_in_browser(client):
+    """同一浏览器两个标签页共享会话：另一标签页改省后，本页旧凭据 409。"""
+
+    first = create_app().test_client()
+    first.get("/")
+    assert first.get("/api/state").status_code == 200
+    session_cookie = first.get_cookie("seam_session").value
+
+    # 用同一会话 Cookie 模拟第二个标签页
+    second = create_app().test_client()
+    second.set_cookie("seam_session", session_cookie)
+    second.get("/")
+    second.set_cookie("csrf_token", first.get_cookie("csrf_token").value)
+
+    old_token = mapping_token(second)
+    changed = valid_raw()
+    changed["side_b"]["darts"] = [{"start": 60, "end": 68}]
+    post(second, "/api/config", changed)
+
+    stale = post(
+        second, "/api/marks", {"a": [10], "b": [10], "mapping_token": old_token}
+    )
+    assert stale.status_code == 409
+    assert stale.get_json()["marks"] == []
